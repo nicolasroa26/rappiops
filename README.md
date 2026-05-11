@@ -16,12 +16,6 @@ Esta solución resuelve ambos con dos módulos: un **bot conversacional** y un *
 
 ---
 
-## Demo
-
-![Demo placeholder](https://via.placeholder.com/800x400?text=Demo+Screenshot)
-
----
-
 ## Arquitectura
 
 ```
