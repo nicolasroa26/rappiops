@@ -1,7 +1,9 @@
 import json
 import math
 
-import anthropic
+from langchain_core.messages import HumanMessage, SystemMessage
+from utils.llm import DEFAULT_MODEL, build_chat_model, is_free, model_id, price_table
+from utils.telemetry import span
 import numpy as np
 import pandas as pd
 
@@ -198,46 +200,42 @@ _USER_INSIGHTS = """\
 Write the executive report now.
 """
 
-_PRICE_INPUT = 3.0 / 1_000_000
-_PRICE_OUTPUT = 15.0 / 1_000_000
-_PRICE_CACHE_WRITE = 3.75 / 1_000_000
-_PRICE_CACHE_READ = 0.30 / 1_000_000
-
-
 def generate_report(
     anomalies: pd.DataFrame,
     trends: pd.DataFrame,
     benchmarks: pd.DataFrame,
     correlations: pd.DataFrame,
     opportunities: pd.DataFrame,
+    model_name: str = DEFAULT_MODEL,
 ) -> tuple[str, float]:
-    client = anthropic.Anthropic()
     findings_json = _findings_to_json(anomalies, trends, benchmarks, correlations, opportunities)
     metric_desc = "\n".join(f"- {k}: {v}" for k, v in METRIC_DESCRIPTIONS.items())
+    system_text = _SYSTEM_INSIGHTS.format(metric_desc=metric_desc)
+    if is_free(model_name):
+        system = SystemMessage(content=system_text)
+    else:
+        system = SystemMessage(content=[{"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}}])
 
-    response = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=3000,
-        system=[{
-            "type": "text",
-            "text": _SYSTEM_INSIGHTS.format(metric_desc=metric_desc),
-            "cache_control": {"type": "ephemeral"},
-        }],
-        messages=[{
-            "role": "user",
-            "content": _USER_INSIGHTS.format(findings=findings_json),
-        }],
-    )
+    with span("insights.report", **{"gen_ai.request.model": model_id(model_name)}) as sp:
+        response = build_chat_model(model_name, max_tokens=3000).invoke(
+            [system, HumanMessage(content=_USER_INSIGHTS.format(findings=findings_json))]
+        )
+        meta = response.usage_metadata or {}
+        n_in, n_out = meta.get("input_tokens", 0), meta.get("output_tokens", 0)
+        details = meta.get("input_token_details", {}) or {}
+        sp.set_attribute("gen_ai.usage.input_tokens", n_in)
+        sp.set_attribute("gen_ai.usage.output_tokens", n_out)
 
-    usage = response.usage
+    p_in, p_out, p_cr, p_cw = price_table(model_name)
     cost = round(
-        usage.input_tokens * _PRICE_INPUT
-        + usage.output_tokens * _PRICE_OUTPUT
-        + getattr(usage, "cache_read_input_tokens", 0) * _PRICE_CACHE_READ
-        + getattr(usage, "cache_creation_input_tokens", 0) * _PRICE_CACHE_WRITE,
+        n_in * p_in + n_out * p_out
+        + details.get("cache_read", 0) * p_cr + details.get("cache_creation", 0) * p_cw,
         4,
     )
-    return response.content[0].text, cost
+    text = response.content if isinstance(response.content, str) else "".join(
+        b.get("text", "") for b in response.content if isinstance(b, dict)
+    )
+    return text, cost
 
 
 def run_insights() -> tuple[str, dict[str, pd.DataFrame], float]:

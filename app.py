@@ -9,6 +9,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from utils.llm import DEFAULT_MODEL, is_free, model_id
+from utils.telemetry import setup_telemetry
+
+setup_telemetry()
+
 st.set_page_config(
   page_title="Rappi Analytics", 
   page_icon="🏍️",
@@ -21,15 +26,17 @@ with st.sidebar:
   st.markdown("## 🏍️ Rappi AI Analytics")
   st.markdown("---")
 
-  api_key = st.text_input(
-    "Anthropic API Key",
-    type="password",
-    value=os.getenv("ANTHROPIC_API_KEY", ""),
-    help="Obtén tu clave en console.anthropic.com",
-  )
-
-  if api_key:
-    os.environ["ANTHROPIC_API_KEY"] = api_key
+  if is_free(DEFAULT_MODEL):
+    api_key = "not-needed"  # local model: no key
+  else:
+    api_key = st.text_input(
+      "Anthropic API Key",
+      type="password",
+      value=os.getenv("ANTHROPIC_API_KEY", ""),
+      help="Obtén tu clave en console.anthropic.com",
+    )
+    if api_key:
+      os.environ["ANTHROPIC_API_KEY"] = api_key
 
   st.markdown("---")
   page = st.radio(
@@ -70,7 +77,10 @@ with st.sidebar:
         st.metric("Costo acumulado", f"${stats['cost_usd']:.4f} USD")
 
   st.markdown("---")
-  st.caption("Modelo: claude-sonnet-4-6\nCosto estimado: $0.25/sesión")
+  if is_free(DEFAULT_MODEL):
+    st.caption(f"Modelo local: {model_id(DEFAULT_MODEL)} (Ollama)\nCosto: gratis")
+  else:
+    st.caption(f"Modelo: {model_id(DEFAULT_MODEL)}")
 
 
 if not api_key:
@@ -134,10 +144,10 @@ def run_bot_streaming(bot, user_message: str) -> tuple[str, list[dict]]:
     with st.status("Consultando datos...", expanded=True) as status:
         for event_type, payload in bot.chat_stream(user_message):
             if event_type == "tool_call":
-                if payload["name"] == "execute_sql":
-                    query = payload["args"].get("query", "").strip().replace("\n", " ")
-                    preview = query[:120] + ("..." if len(query) > 120 else "")
-                    st.write(f"**SQL →** `{preview}`")
+                if payload["name"] == "query_data":
+                    req = json.dumps(payload["args"].get("request", {}), ensure_ascii=False)
+                    preview = req[:160] + ("..." if len(req) > 160 else "")
+                    st.write(f"**Consulta →** `{preview}`")
                 elif payload["name"] == "create_chart":
                     title = payload["args"].get("title", "Gráfico")
                     st.write(f"**Gráfico →** {title}")
