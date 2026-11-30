@@ -28,3 +28,8 @@ build/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Evaluation outputs (generated)
+evals/results/
+.pytest_cache/
+traces/

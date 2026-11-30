@@ -1,0 +1,28 @@
+-r requirements.txt
+
+# Tests + evaluation (not needed to run the app).
+#
+#   pip install -r requirements-eval.txt
+#   pip install --no-deps ragas==0.4.4
+#
+# ragas is installed with --no-deps on purpose: it declares `scikit-network`, which has no wheel for
+# Python 3.14 and fails to build. scikit-network is only used by ragas' synthetic *testset generator*,
+# which this project does not use (the golden dataset is hand-built in evals/build_golden.py).
+# On Python <= 3.13 a plain `pip install ragas==0.4.4` also works.
+pytest==9.2.0
+appdirs==1.4.4
+datasets==5.2.0
+diskcache==5.6.3
+instructor==1.17.0
+langchain==1.2.18
+langchain-community==0.4.1
+langchain-openai==1.2.1
+nest-asyncio==1.6.0
+networkx==3.7
+openai==2.54.0
+pillow==12.2.0
+requests==2.33.1
+rich==14.3.4
+tiktoken==0.14.0
+tqdm==4.70.1
+typer==0.29.2

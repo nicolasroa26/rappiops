@@ -1,0 +1,18 @@
+[project]
+name = "rappi-analytics"
+version = "0.1.0"
+description = "Agente conversacional + insights para operaciones Rappi (gramática de consulta cerrada, solo lectura)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::PendingDeprecationWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# Conjunto mínimo y estricto: errores de sintaxis/runtime y imports/variables sin usar.
+select = ["E9", "F"]

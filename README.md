@@ -1,247 +1,111 @@
-# Rappi AI Analytics — Sistema de Análisis Inteligente para Operaciones
+# Rappi AI Analytics
 
-Solución al caso técnico para el rol de **AI Engineer en Rappi**.  
-Sistema que democratiza el acceso a datos operacionales y automatiza la generación de insights accionables para los equipos de SP&A y Operations.
+Sistema de análisis inteligente para operaciones Rappi (caso técnico AI Engineer). Dos módulos sobre un mismo conjunto de datos:
 
----
+- **Bot conversacional**: un agente (LangGraph) responde preguntas de negocio sobre métricas por zona y país, y genera gráficos.
+- **Insights**: detecta anomalías, tendencias en deterioro, outliers vs. pares, correlaciones y oportunidades, y redacta un reporte ejecutivo con un LLM.
 
-## Problema que resuelve
+## Decisión de diseño central: el agente no escribe SQL
 
-Rappi opera en 9 países con cientos de zonas geográficas. Los equipos de Strategy, Planning & Analytics enfrentan dos problemas:
+El agente solo puede enviar **una petición tipada** a la herramienta `query_data` (8 métodos: `ranking`, `aggregate`, `trend`, `change`, `streak`, `screen`, `profile`, `lookup`). El motor la valida y la compila a SQL parametrizado desde plantillas fijas. Esto hace al agente más seguro y también **evaluable**: se puede comparar su petición con una de referencia.
 
-1. **Acceso fragmentado:** Responder preguntas de negocio requiere conocimiento técnico de SQL y Python.
-2. **Análisis manual repetitivo:** Cada semana se dedican horas a identificar zonas problemáticas, oportunidades y anomalías.
+Defensa en profundidad (todo en `utils/`):
 
-Esta solución resuelve ambos con dos módulos: un **bot conversacional** y un **sistema de insights automáticos**.
+| Capa | Dónde | Qué hace |
+|---|---|---|
+| Gramática cerrada | `query_engine.py` | `extra="forbid"`, métodos/semanas/dimensiones como `Literal`; no existe un método que escriba |
+| Parámetros enlazados | `query_engine.py` (`_where`) | El texto del usuario solo llega a SQL como `?`, con wildcards de LIKE escapados |
+| Conexión de solo lectura | `data_loader.py` | `PRAGMA query_only` + authorizer de SQLite + lista blanca de funciones |
+| Límites | `query_engine.py`, `schema.py` | Timeout de 5 s y máximo 50 filas por respuesta |
+| Prompt | `bot.py` | Reglas de solo lectura y datos tratados como datos, no instrucciones (capa más débil: depende del modelo) |
 
----
+Además, el motor lleva semántica de negocio: polaridad por métrica (en `Restaurants Markdowns / GMV` menor es mejor), `warnings` de calidad de datos para valores fuera de rango (p. ej. Lead Penetration > 1), `n_zones`, `truncated` y los umbrales usados.
 
 ## Arquitectura
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                   Streamlit UI (app.py)              │
-│                                                      │
-│   ┌─────────────────┐     ┌───────────────────────┐  │
-│   │   Rappi Bot      │     │   Insights Automáticos│  │
-│   │                  │     │                       │  │
-│   │  LangGraph Agent │     │  Análisis estadístico │  │
-│   │  ┌────────────┐  │     │  + Claude report      │  │
-│   │  │execute_sql │  │     │                       │  │
-│   │  │create_chart│  │     │  Anomalías            │  │
-│   │  └────────────┘  │     │  Tendencias           │  │
-│   │  MemorySaver     │     │  Benchmarking         │  │
-│   └────────┬─────────┘     │  Correlaciones        │  │
-│            │               │  Oportunidades        │  │
-└────────────┼───────────────┴───────────────────────┘──┘
-             │
-   ┌─────────▼──────────┐
-   │  SQLite (in-memory) │  ← cargado desde Excel con pandas
-   │  • input_metrics    │
-   │  • orders           │
-   │  • summary          │
-   └────────────────────┘
-             │
-   ┌─────────▼──────────┐
-   │  Claude Sonnet 4.6  │  (Anthropic API + prompt caching)
-   └────────────────────┘
+Streamlit (app.py)
+ ├─ Rappi Bot ── RappiBot (LangGraph: agent ⇄ tools) ── query_data ─▶ QueryEngine ─▶ SQLite :memory: (solo lectura)
+ │                       │                                   └─ create_chart ─▶ Plotly
+ │                       └─ utils/llm.py: Ollama local (por defecto) o Claude
+ └─ Insights ── pandas (detectores) ─▶ LLM ─▶ reporte (PDF / JSON / CSV)
+
+Telemetría: utils/telemetry.py (OpenTelemetry) · Evals: evals/ · Tests: tests/
 ```
 
-**Flujo del bot:**
-1. El usuario hace una pregunta en lenguaje natural.
-2. El agente LangGraph decide qué herramientas usar.
-3. `execute_sql` consulta la base de datos SQLite en memoria.
-4. `create_chart` encola gráficos Plotly cuando aplica.
-5. Claude genera una respuesta en lenguaje de negocio.
-6. El historial se comprime para optimizar el uso de tokens.
-
-**Flujo de insights:**
-1. Se ejecutan 5 análisis estadísticos sobre los datos (pandas/numpy).
-2. Los hallazgos se serializan a JSON y se envían a Claude como contexto.
-3. Claude genera un reporte ejecutivo en Markdown (~900 palabras, en español).
-
----
-
-## Stack Tecnológico
-
-| Capa | Tecnología | Versión | Motivo |
-|---|---|---|---|
-| Frontend | Streamlit | 1.57 | UI rápida para datos, sin frontend propio |
-| LLM | Claude Sonnet 4.6 | anthropic 0.101 | Mejor balance costo/calidad para análisis de datos |
-| Agente | LangGraph | 1.1.10 | Control explícito del ciclo de razonamiento (ReAct) |
-| LLM binding | LangChain Anthropic | 1.4.3 | Integración LangGraph ↔ Claude |
-| Base de datos | SQLite in-memory | stdlib | Sin dependencias externas, carga rápida desde Excel |
-| Análisis | pandas + numpy | 3.0 / 2.4 | Estadística descriptiva para insights |
-| Visualización | Plotly | 6.7 | Gráficos interactivos embebidos en Streamlit |
-| PDF export | fpdf2 | 2.8.7 | Generación de reportes PDF sin dependencias pesadas |
-| Config | python-dotenv | 1.2.2 | Gestión segura de API keys |
-
----
-
-## Decisiones Técnicas Clave
-
-### ¿Por qué LangGraph sobre una cadena simple?
-LangGraph permite controlar explícitamente el ciclo agent → tools → agent con checkpointing, lo que habilita la memoria conversacional persistente y el streaming de eventos (el usuario ve en tiempo real qué SQL se ejecuta).
-
-### ¿Por qué SQLite en memoria?
-Evita configuración de base de datos externa. El Excel (~MB) se carga en ~300ms al inicio, y SQLite soporta todo el SQL necesario para las queries de negocio. En producción se reemplazaría por el data warehouse existente de Rappi.
-
-### ¿Por qué prompt caching?
-El system prompt con el esquema de la base de datos (~2K tokens) se cachea en cada request. Con `cache_read` a $0.30/M tokens vs $3.00/M tokens del input normal, el costo de una sesión larga cae ~85% después del primer mensaje.
-
-### ¿Por qué compresión de historial?
-Los resultados SQL completos de turnos anteriores se reemplazan por resúmenes (`rows`, `columns`, `[abridged]`). Mantiene el contexto conversacional sin que el historial crezca O(n) con cada mensaje.
-
----
-
-## Costos Estimados
-
-Precios de **Claude Sonnet 4.6** (Mayo 2026):
-
-| Token type | Precio |
+| Archivo | Responsabilidad |
 |---|---|
-| Input | $3.00 / 1M tokens |
-| Output | $15.00 / 1M tokens |
-| Cache write | $3.75 / 1M tokens |
-| Cache read | $0.30 / 1M tokens |
+| `utils/schema.py` | Única fuente de verdad: métricas, semanas, países, polaridad, rangos válidos |
+| `utils/data_loader.py` | Carga del Excel a SQLite en memoria y bloqueo de solo lectura |
+| `utils/query_engine.py` | Gramática, validación y compilación a SQL |
+| `utils/bot.py` | Agente LangGraph, herramientas, prompt, historial comprimido |
+| `utils/llm.py` | Selección del modelo (Ollama o Anthropic) y precios |
+| `utils/insights.py` | Detectores estadísticos y reporte |
+| `utils/telemetry.py`, `trace_report.py` | Trazas OpenTelemetry y resumen |
 
-**Estimaciones por uso:**
+## Puesta en marcha
 
-| Escenario | Costo estimado |
-|---|---|
-| Pregunta simple (1 pregunta) | ~$0.04 USD |
-| Pregunta compleja (1 pregunta) | ~$0.26 USD |
-| **Sesión de 10 preguntas simples** | **~$0.40 USD** |
-| **Sesión de 10 preguntas complejas** | **~$2.60 USD** |
-| **Rango típico por sesión de 10 preguntas** | **$0.40 – $2.60 USD** |
-| Generación de reporte de insights | ~$0.07 USD |
-
-> El costo varía según la complejidad de las preguntas, el número de queries SQL ejecutadas y la longitud del historial conversacional. El prompt caching reduce el costo en preguntas simples (lecturas de caché a $0.30/M vs $3.00/M de input normal), pero en preguntas complejas con múltiples llamadas a herramientas el costo por pregunta puede ser significativamente mayor.
-
----
-
-## Estructura del Proyecto
-
-```
-solucionCaso2/
-├── app.py                  # Aplicación principal Streamlit
-├── utils/
-│   ├── bot.py              # RappiBot: agente LangGraph + herramientas SQL/chart
-│   ├── data_loader.py      # Carga Excel → SQLite, esquema de BD
-│   └── insights.py         # Análisis estadístico + generación de reporte Claude
-├── data/
-│   └── *.xlsx              # Dataset operacional de Rappi
-├── requirements.txt
-├── .env.example
-└── README.md
-```
-
----
-
-## Instalación y Ejecución
-
-### Requisitos previos
-- Python 3.10+
-- API Key de Anthropic ([console.anthropic.com](https://console.anthropic.com))
-
-### Pasos
+Requiere Python ≥ 3.11 (probado en 3.14).
 
 ```bash
-# 1. Clonar el repositorio
-git clone <url-del-repo>
-cd solucionCaso2
-
-# 2. Crear entorno virtual
-python -m venv venv
-venv\Scripts\activate        # Windows
-# source venv/bin/activate   # Mac/Linux
-
-# 3. Instalar dependencias
+python -m venv env && source env/bin/activate      # Windows: env\Scripts\activate
 pip install -r requirements.txt
-
-# 4. Configurar API Key
 cp .env.example .env
-# Editar .env y agregar tu ANTHROPIC_API_KEY
+```
 
-# 5. Ejecutar
+**Modelo local y gratis (por defecto):**
+
+```bash
+ollama pull qwen3:14b
+ollama serve
 streamlit run app.py
 ```
 
-La aplicación abrirá automáticamente en `http://localhost:8501`.
+**Con Claude:** en `.env` pon `LLM_MODEL=claude-sonnet-4-6` y tu `ANTHROPIC_API_KEY`.
 
-### Variables de entorno
+## Tests
 
-```env
-ANTHROPIC_API_KEY=sk-ant-api03-...
+```bash
+pip install pytest
+pytest            # ~10 s, sin red ni LLM
 ```
 
-También puedes ingresar la API key directamente en la barra lateral de la app.
+Cubren: conexión de solo lectura, rechazo de peticiones maliciosas, texto libre como parámetro, polaridad, truncamiento, warnings de calidad, concurrencia y que el golden dataset coincida con un oráculo independiente en pandas.
 
----
+## Evaluación
 
-## Funcionalidades
+Detalle completo en [`evals/README.md`](evals/README.md). Resumen: golden dataset de 33 casos (con trampas deliberadas), métricas deterministas y métricas ragas con juez LLM.
 
-### Módulo 1: Rappi Bot
+```bash
+pip install -r requirements-eval.txt && pip install --no-deps ragas==0.4.4
+python -m evals.run_eval --no-judge        # deterministas
+python -m evals.run_eval                   # + juez ragas
+```
 
-- **Lenguaje natural a SQL:** El bot traduce preguntas de negocio a queries SQL y ejecuta sobre los datos reales.
-- **Tipos de análisis soportados:**
-  - Filtrado: *"¿Cuáles son las 5 zonas con mayor Lead Penetration?"*
-  - Comparación: *"Compara Perfect Orders entre zonas Wealthy y Non Wealthy en México"*
-  - Tendencias: *"Muestra la evolución de Gross Profit UE en Chapinero las últimas 8 semanas"*
-  - Agregaciones: *"¿Cuál es el promedio de Lead Penetration por país?"*
-  - Multivariable: *"¿Qué zonas tienen alto Lead Penetration pero bajo Perfect Orders?"*
-  - Inferencia: *"¿Qué zonas crecen más en órdenes y qué podría explicarlo?"*
-- **Memoria conversacional:** El historial se mantiene durante la sesión con compresión inteligente.
-- **Visualizaciones automáticas:** Genera gráficos de línea, barras y dispersión según el tipo de pregunta.
-- **Sugerencias proactivas:** Muestra preguntas de ejemplo al iniciar la conversación.
-- **Exportar conversación:** Descarga el historial en JSON.
-- **Nueva conversación:** Reinicia el agente y el historial con un clic.
+### Resultados actuales (honestos)
 
-### Módulo 2: Insights Automáticos
+Última corrida completa, agente `qwen3:14b` local, **sin juez**:
 
-Análisis estadístico automático en 5 categorías:
+| Métrica | Media | Casos ≥ 0.8 |
+|---|---|---|
+| `fact_coverage` | 0.57 | 52 % |
+| `tool_call_recall` | 0.65 | 66 % |
+| `behavior_checks` | 1.00 | 100 % |
 
-| Categoría | Metodología |
-|---|---|
-| **Anomalías** | Cambio WoW > 10% en cualquier métrica |
-| **Tendencias deterioradas** | 3+ semanas consecutivas de caída |
-| **Benchmarking** | Z-score > 1.5 vs. pares (mismo país + tipo de zona) |
-| **Correlaciones** | Correlaciones de Pearson \|r\| > 0.5 entre métricas |
-| **Oportunidades** | Crecimiento de órdenes > 5% en 3 semanas |
+13 de 33 casos quedaron bajo el umbral; las categorías más débiles son `multivariable` y `aggregation`. **Las métricas con juez LLM (faithfulness, goal accuracy, rúbricas de comportamiento) aún no se han ejecutado**, así que no hay medición de anti-alucinación ni de rechazo de escrituras más allá del chequeo de integridad de la base.
 
-- **Reporte ejecutivo:** Claude genera un análisis narrativo en español (~900 palabras) con resumen ejecutivo, detalle por categoría y recomendaciones accionables.
-- **Exportación:** PDF, JSON o CSV (ZIP con tablas de datos).
+## Observabilidad
 
----
+Cada turno es una traza OpenTelemetry (`agent.turn` → `llm.call` / `tool.*`) con atributos `gen_ai.*`. Por defecto se escribe en `traces/spans.jsonl`; con `OTEL_EXPORTER_OTLP_ENDPOINT` va a Jaeger, Phoenix, Tempo, etc. El contenido de las preguntas **no** se guarda salvo `OTEL_CAPTURE_CONTENT=1`. Ver [`docs_observabilidad.md`](docs_observabilidad.md).
 
-## Limitaciones y Próximos Pasos
+```bash
+python -m utils.trace_report
+```
 
-**Limitaciones actuales:**
-- Los datos se cargan en memoria al iniciar; con datasets muy grandes (>500K filas) convendría migrar a DuckDB o un warehouse real.
-- El bot usa `bot.chat()` (blocking) sin streaming token a token; en producción sería mejor streaming completo.
-- Sin autenticación: cualquiera con acceso a la URL puede usar la app.
+## Limitaciones conocidas
 
-**Con más tiempo:**
-- Conexión directa al data warehouse de Rappi (BigQuery/Redshift) en lugar de Excel.
-- Envío automático del reporte semanal por email/Slack.
-- Panel de administración para ver uso de tokens y costos por usuario.
-- Deployment en Streamlit Cloud o Railway para acceso remoto sin instalación local.
-- Evaluación automática de la calidad de las respuestas del bot (LLM-as-judge).
-
----
-
-## Métricas del Dataset
-
-| Métrica | Descripción |
-|---|---|
-| Lead Penetration | Tiendas habilitadas / (Prospectos + Habilitadas + Left Rappi) |
-| Perfect Orders | Pedidos sin incidencias / Total pedidos |
-| Gross Profit UE | Margen bruto / Total pedidos |
-| % PRO Users Who Breakeven | Usuarios Pro que recuperan el costo de membresía |
-| MLTV Top Verticals Adoption | Usuarios multi-vertical / Total usuarios |
-
----
-
-## Contacto
-
-Desarrollado por **Nicolas Roa** como solución al caso técnico de Rappi.
+- El módulo Insights aún no comparte la lógica de polaridad ni la definición de "deterioro" con el bot.
+- Las métricas OpenTelemetry (tokens, duración) se registran pero todavía no tienen exportador configurado; las trazas sí funcionan.
+- `create_chart` no valida que los datos del gráfico provengan de resultados reales.
+- Sin manejo explícito de caída del LLM (Ollama apagado) en la UI.
+- La app no tiene autenticación: no exponerla a internet.
